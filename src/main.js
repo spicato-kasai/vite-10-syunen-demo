@@ -4,6 +4,20 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import AmmoInit from "ammo.js";
 
 // ── 定数 ──────────────────────────────────────────
+// ── SVG 石の形状定義 ────────────────────────────────
+// SVG viewBox: 356x506、頂点を中心基準・Y反転してゲーム座標に変換
+const SVG_VERTS_RAW = [
+	[1, 102],
+	[97, 1],
+	[272, 23],
+	[355, 163],
+	[322, 383],
+	[217, 505],
+	[138, 490],
+	[33, 429],
+	[1, 258],
+];
+
 const VIEW_SIZE = 500; // canvas 描画サイズ
 const BOX_W = 500; // 箱の幅（物理単位 = px相当）
 const BOX_H = 500; // 箱の高さ
@@ -154,36 +168,75 @@ function createBox() {
 	makeStaticRect(WALL_T, BOX_H + WALL_T, HALF_W + WALL_T / 2, FLOOR_Y + BOX_H / 2 - WALL_T / 2, beige, true);
 }
 
+// ── SVG ヘルパー ──────────────────────────────────
+
+// SVG座標（左上原点・Y下向き）→ ゲーム座標（中心原点・Y上向き）
+function buildSvgVerts(scale) {
+	const cx = 356 / 2; // 178
+	const cy = 506 / 2; // 253
+	return SVG_VERTS_RAW.map(([x, y]) => [
+		(x - cx) * scale,
+		-(y - cy) * scale, // Y反転
+	]);
+}
+
+// Three.js の多角形メッシュを生成
+function createSvgStoneMesh(verts, color) {
+	const shape2d = new THREE.Shape();
+	shape2d.moveTo(verts[0][0], verts[0][1]);
+	for (let i = 1; i < verts.length; i++) {
+		shape2d.lineTo(verts[i][0], verts[i][1]);
+	}
+	shape2d.closePath();
+
+	const geo = new THREE.ShapeGeometry(shape2d);
+	const mat = new THREE.MeshStandardMaterial({ color, side: THREE.DoubleSide });
+	const mesh = new THREE.Mesh(geo, mat);
+
+	// エッジ表示
+	const eg = new THREE.EdgesGeometry(geo);
+	mesh.add(new THREE.LineSegments(eg, new THREE.LineBasicMaterial({ color: 0x333333 })));
+
+	return mesh;
+}
+
+// Ammo の凸包形状を生成（各石ごとに独立して作成）
+function createSvgPhysicsShape(verts) {
+	const hull = new Ammo.btConvexHullShape();
+	for (const [x, y] of verts) {
+		hull.addPoint(new Ammo.btVector3(x, y, -DEPTH / 2), false);
+		hull.addPoint(new Ammo.btVector3(x, y, DEPTH / 2), false);
+	}
+	// 第2引数 true で AABB を再計算
+	hull.addPoint(new Ammo.btVector3(verts[0][0], verts[0][1], 0), true);
+	hull.setMargin(0.05);
+	return hull;
+}
+
 // ── 石の生成・削除 ────────────────────────────────
+
 function spawnStones() {
 	clearStones();
 
-	const COLORS = [0xc0756c, 0xd4957a, 0xb5a090, 0x8aab8a, 0x7a9ab5, 0xb5907a, 0xa08888, 0x8899aa, 0xaaaa88, 0x998877];
+	const COLOR = 0xb5a090;
+	const scale = STONE_R / 253;
+	const verts = buildSvgVerts(scale);
 
 	for (let i = 0; i < STONE_COUNT; i++) {
-		const geo = new THREE.CircleGeometry(STONE_R, 24);
-		const mat = new THREE.MeshStandardMaterial({ color: COLORS[i] });
-		const mesh = new THREE.Mesh(geo, mat);
+		const mesh = createSvgStoneMesh(verts, COLOR);
+		const shape = createSvgPhysicsShape(verts); // 石ごとに独立した形状
 
-		// エッジ
-		const eg = new THREE.EdgesGeometry(new THREE.CircleGeometry(STONE_R, 24));
-		mesh.add(new THREE.LineSegments(eg, new THREE.LineBasicMaterial({ color: 0x333333 })));
-
-		// 左右に5個ずつ散らばせる
 		const side = i < 5 ? -1 : 1;
 		const idx = i % 5;
 		const x = side * (HALF_W + 160 + (Math.random() - 0.5) * 80);
 		const y = REST_Y + idx * (STONE_R * 2 + 20) + (Math.random() - 0.5) * 20;
-
-		const shape = new Ammo.btSphereShape(STONE_R);
-		shape.setMargin(0.05);
 
 		const body = makeBody(mesh, shape, 20, x, y);
 		body.setFriction(0.8);
 		body.setRollingFriction(0.2);
 		body.setDamping(0.4, 0.6);
 
-		stones.push({ mesh, body });
+		stones.push({ mesh, body, shape }); // shape も保持してメモリ解放に使う
 	}
 
 	settledFrames = 0;
@@ -192,9 +245,11 @@ function spawnStones() {
 
 function clearStones() {
 	while (stones.length > 0) {
-		const { body, mesh } = stones.pop();
+		const { body, mesh, shape } = stones.pop();
 		world.removeRigidBody(body);
 		scene.remove(mesh);
+		Ammo.destroy(body); // メモリ解放
+		Ammo.destroy(shape); // メモリ解放
 	}
 }
 
